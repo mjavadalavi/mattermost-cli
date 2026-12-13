@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Optional helper: copy the Mattermost session token (MMAUTHTOKEN cookie) out of a browser that is
+already signed in through SSO, so `mm` can use it. Replaces the manual copy in `mm login --sso`.
+
+It needs a local browser-automation bridge that speaks the Kimi WebBridge HTTP protocol on 127.0.0.1:10086
+and exposes Chrome DevTools `Network.getCookies`. It is NOT required to use mm.
+
+Usage:  contrib/webbridge-refresh-token            # saves MATTERMOST_TOKEN in the mm env file
+        contrib/webbridge-refresh-token --list     # prints cookie NAMES only, for debugging
+The server comes from MATTERMOST_URL (env or the mm env file). The token is never printed.
+"""
+import json
+import os
+import sys
+import tempfile
+import urllib.request
+
+BRIDGE = "http://127.0.0.1:10086/command"
+SESSION = "mm-refresh"
+ENV = os.environ.get("MATTERMOST_ENV_FILE") or os.path.expanduser("~/.config/mattermost/env")
+
+
+def call(action, args):
+    body = json.dumps({"action": action, "args": args, "session": SESSION}).encode()
+    request = urllib.request.Request(BRIDGE, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        reply = json.loads(response.read().decode())
+    if not reply.get("ok"):
+        raise SystemExit(f"bridge error in {action}: {reply.get('error')}")
+    return reply["data"]
+
+
+def find_cookies(node, found):
+    if isinstance(node, dict):
+        if "name" in node and "value" in node:
+            found.append(node)
+        for value in node.values():
+            find_cookies(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            find_cookies(value, found)
+
+
+def env_lines():
+    return open(ENV, encoding="utf-8").read().splitlines() if os.path.exists(ENV) else []
+
+
+def server_url():
+    url = os.environ.get("MATTERMOST_URL", "")
+    for line in env_lines():
+        if line.startswith("MATTERMOST_URL=") and not url:
+            url = line.split("=", 1)[1].strip()
+    if not url:
+        raise SystemExit("set MATTERMOST_URL (or run `mm login --url ...` once)")
+    return url.rstrip("/")
+
+
+def save_token(token):
+    lines = [line for line in env_lines() if not line.startswith("MATTERMOST_TOKEN=")] + [f"MATTERMOST_TOKEN={token}"]
+    os.makedirs(os.path.dirname(ENV), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ENV), prefix=".env-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp, ENV)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def main():
+    url = server_url()
+    work = call("navigate", {"url": url + "/", "newTab": True, "group_title": "Mattermost token refresh"}).get("workId")
+    try:
+        cookies = []
+        find_cookies(call("cdp", {"method": "Network.getCookies", "params": {"urls": [url]}}), cookies)
+        if "--list" in sys.argv:
+            print("cookie names:", sorted({c["name"] for c in cookies}))
+            return
+        token = next((c["value"] for c in cookies if c["name"] == "MMAUTHTOKEN" and c["value"]), None)
+        if not token:
+            raise SystemExit("no MMAUTHTOKEN cookie; sign in to Mattermost in that browser first.")
+        save_token(token)
+        print(f"token saved to {ENV} (mode 600); length {len(token)}; not printed.")
+    finally:
+        if work:
+            call("finish_browser_work", {"workId": work})
+
+
+if __name__ == "__main__":
+    main()
